@@ -323,10 +323,18 @@ impl OptUdeps {
 			.collect::<HashSet<_>>();
 
 		let mut lib_stem_to_pkg_id = HashMap::new();
+		let mut unhashed_libs = HashMap::<PathBuf, HashMap<String, PackageId>>::new();
 		for cmd_info in data.all_cmd_infos.iter() {
 			let lib_stem = cmd_info.get_artifact_base_name();
-			//println!("lib stem {} -> {}", lib_stem, cmd_info.pkg);
-			lib_stem_to_pkg_id.insert(lib_stem, cmd_info.pkg);
+			if cmd_info.extra_filename.is_empty() {
+				// Cargo can omit the filename suffix for local libraries.
+				// In that case the output directory helps disambiguate equal stems.
+				if let Ok(dir) = Path::new(&cmd_info.out_dir).canonicalize() {
+					unhashed_libs.entry(dir).or_default().insert(lib_stem, cmd_info.pkg);
+				}
+			} else {
+				lib_stem_to_pkg_id.insert(lib_stem, cmd_info.pkg);
+			}
 		}
 		enum BackendData {
 			Depinfo(DepInfo),
@@ -361,11 +369,20 @@ impl OptUdeps {
 							// internally and computes in its "compute_metadata" function,
 							// and cratename is the snakecased crate name.
 
-							// First, we continue if there is no - in the filename.
-							// it's likely a source file or some other artifact we aren't
-							// interested in. This is obviously only a stupid heuristic.
 							let lib_name = match fs.split_once('-') {
-								None => continue,
+								None => {
+									if matches!(dep.extension().and_then(|ext| ext.to_str()), Some("rlib" | "rmeta")) {
+										if let Some(pkg_id) = dep.parent()
+											.and_then(|dir| dir.canonicalize().ok())
+											.and_then(|dir| unhashed_libs.get(&dir))
+											.and_then(|libs| libs.get(&fs)) {
+											if let Some(dependency_name) = dnv.by_package_id.get(pkg_id) {
+												used_dependencies.insert((cmd_info.pkg, *dependency_name));
+											}
+										}
+									}
+									continue;
+								},
 								Some((lib_name, _)) => lib_name
 							};
 
@@ -779,7 +796,7 @@ fn cmd_info(id :PackageId, custom_build :bool, cmd :&ProcessBuilder) -> CargoRes
 	let pkg = id;
 	let crate_name = crate_name.ok_or_else(|| anyhow::anyhow!("crate name needed"))?;
 	let crate_type = crate_type.unwrap_or_else(|| "bin".to_owned());
-	let extra_filename = extra_filename.ok_or_else(|| anyhow::anyhow!("extra-filename needed"))?;
+	let extra_filename = extra_filename.unwrap_or_default();
 	let out_dir = out_dir.ok_or_else(|| anyhow::anyhow!("outdir needed"))?;
 
 	Ok(CmdInfo {
